@@ -5,7 +5,8 @@ import { getAttendancePercentage, getAttendanceStats, type AttendanceRecord } fr
 
 // Types
 type Subject = { id: number; name: string };
-type Course = { id: number; subject_id: number; name: string; schedule?: number[]; year?: number };
+type Division = { id: number; name: string; year: number };
+type Course = { id: number; subject_id: number; division_id: number; name: string; subject_name?: string; schedule?: number[]; year?: number };
 type Student = { id: string; listNumber: number; name: string; group?: string };
 
 // Small shared helper: fetch JSON and throw on non-2xx so callers can .catch()
@@ -79,63 +80,59 @@ function ConfirmModal({
   );
 }
 
-function SubjectList() {
-  const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [newSubjectName, setNewSubjectName] = useState('');
+function DivisionList() {
+  const [divisions, setDivisions] = useState<Division[]>([]);
+  const [newName, setNewName] = useState('');
+  const [newYear, setNewYear] = useState<number>(new Date().getFullYear());
   const [isAdding, setIsAdding] = useState(false);
-  const [subjectToDelete, setSubjectToDelete] = useState<Subject | null>(null);
+  const [divisionToDelete, setDivisionToDelete] = useState<Division | null>(null);
   const [fileToRestore, setFileToRestore] = useState<File | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const fetchSubjects = () => {
-    fetchJson('/api/subjects')
-      .then(setSubjects)
+  const fetchDivisions = () => {
+    fetchJson('/api/divisions')
+      .then(setDivisions)
       .catch(err => {
-        console.error('Error cargando materias:', err);
-        alert('No se pudieron cargar las materias. Verifique la conexión.');
+        console.error('Error cargando cursos:', err);
+        alert('No se pudieron cargar los cursos. Verifique la conexión.');
       });
   };
 
   useEffect(() => {
-    fetchSubjects();
+    fetchDivisions();
   }, []);
 
-  const handleAddSubject = async (e: React.FormEvent) => {
+  const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newSubjectName.trim()) return;
-    
-    await fetch('/api/subjects', {
+    if (!newName.trim()) return;
+
+    await fetch('/api/divisions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: newSubjectName })
+      body: JSON.stringify({ name: newName, year: newYear })
     });
-    
-    setNewSubjectName('');
+
+    setNewName('');
+    setNewYear(new Date().getFullYear());
     setIsAdding(false);
-    fetchSubjects();
+    fetchDivisions();
   };
 
-  const handleDeleteSubject = async (password?: string) => {
-    if (!subjectToDelete) return;
-    const res = await fetch(`/api/subjects/${subjectToDelete.id}`, { 
+  const handleDelete = async (password?: string) => {
+    if (!divisionToDelete) return;
+    const res = await fetch(`/api/divisions/${divisionToDelete.id}`, {
       method: 'DELETE',
       headers: { 'x-admin-password': password || '' }
     });
-    
+
     if (res.status === 403) {
       alert('Contraseña incorrecta');
       return;
     }
 
-    setSubjectToDelete(null);
-    fetchSubjects();
-  };
-
-  const handleRestoreClick = () => {
-    if (fileInputRef.current) {
-      fileInputRef.current.click();
-    }
+    setDivisionToDelete(null);
+    fetchDivisions();
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -151,7 +148,7 @@ function SubjectList() {
 
   const handleRestoreSubmit = async (password?: string) => {
     if (!fileToRestore) return;
-    
+
     setIsRestoring(true);
     const formData = new FormData();
     formData.append('backup', fileToRestore);
@@ -169,7 +166,7 @@ function SubjectList() {
         alert('Contraseña incorrecta');
       } else if (res.ok) {
         alert('Restauración completada con éxito');
-        fetchSubjects(); // Refresh subjects locally
+        fetchDivisions();
       } else {
         const errorData = await res.json();
         alert('Error en la restauración: ' + (errorData.error || 'Error desconocido'));
@@ -187,7 +184,7 @@ function SubjectList() {
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-8">
         <h1 className="text-3xl font-bold text-slate-800 flex items-center gap-3">
           <BookOpen className="w-8 h-8 text-indigo-600" />
-          Materias
+          Cursos
         </h1>
         <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
           <input
@@ -198,7 +195,7 @@ function SubjectList() {
             className="hidden"
           />
           <button
-            onClick={handleRestoreClick}
+            onClick={() => fileInputRef.current?.click()}
             disabled={isRestoring}
             className="flex-1 sm:flex-none justify-center flex items-center gap-2 bg-amber-50 text-amber-600 hover:bg-amber-100 px-4 py-2 rounded-lg font-medium transition-colors disabled:opacity-50"
             title="Restaurar de backup"
@@ -212,24 +209,33 @@ function SubjectList() {
           >
             <Download className="w-4 h-4" /> Respaldo
           </a>
-          <button 
+          <button
             onClick={() => setIsAdding(!isAdding)}
             className="flex-1 sm:flex-none justify-center flex items-center gap-2 bg-indigo-50 text-indigo-600 hover:bg-indigo-100 px-4 py-2 rounded-lg font-medium transition-colors"
           >
-            <Plus className="w-4 h-4" /> Añadir Materia
+            <Plus className="w-4 h-4" /> Añadir Curso
           </button>
         </div>
       </div>
 
       {isAdding && (
-        <form onSubmit={handleAddSubject} className="mb-6 bg-white p-4 rounded-xl shadow-sm border border-slate-200 flex flex-col sm:flex-row gap-4">
+        <form onSubmit={handleAdd} className="mb-6 bg-white p-4 rounded-xl shadow-sm border border-slate-200 flex flex-col sm:flex-row gap-4">
           <input
             type="text"
-            value={newSubjectName}
-            onChange={(e) => setNewSubjectName(e.target.value)}
-            placeholder="Nombre de la Materia (ej: Matemática)"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="Nombre del Curso (ej: 5°1°)"
             className="flex-1 border border-slate-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             autoFocus
+          />
+          <input
+            type="number"
+            value={newYear}
+            onChange={(e) => setNewYear(Number(e.target.value))}
+            min={2000}
+            max={2100}
+            title="Año lectivo"
+            className="w-full sm:w-28 border border-slate-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
           <button type="submit" className="bg-indigo-600 text-white px-6 py-2 rounded-lg font-medium hover:bg-indigo-700 transition-colors w-full sm:w-auto">
             Guardar
@@ -237,37 +243,37 @@ function SubjectList() {
         </form>
       )}
 
-      {subjects.length === 0 && !isAdding && (
+      {divisions.length === 0 && !isAdding && (
         <div className="text-center py-12 bg-white rounded-xl border border-slate-200 border-dashed">
-          <p className="text-slate-500 mb-4">No hay materias, cree una para empezar</p>
-          <button 
+          <p className="text-slate-500 mb-4">No hay cursos, cree uno para empezar</p>
+          <button
             onClick={() => setIsAdding(true)}
             className="inline-flex items-center gap-2 bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 rounded-lg font-medium transition-colors"
           >
-            <Plus className="w-4 h-4" /> Añadir Materia
+            <Plus className="w-4 h-4" /> Añadir Curso
           </button>
         </div>
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {subjects.map(subject => (
+        {divisions.map(division => (
           <Link
-            key={subject.id}
-            to={`/subjects/${subject.id}/courses`}
+            key={division.id}
+            to={`/divisions/${division.id}`}
             className="bg-white rounded-xl p-6 shadow-sm border border-slate-200 hover:shadow-md hover:border-indigo-300 transition-all group flex items-center justify-between"
           >
             <span className="text-lg font-medium text-slate-700 group-hover:text-indigo-700">
-              {subject.name}
+              {division.name} <span className="text-sm text-slate-400">{division.year}</span>
             </span>
             <div className="flex items-center gap-2">
               <button
                 onClick={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  setSubjectToDelete(subject);
+                  setDivisionToDelete(division);
                 }}
                 className="p-2 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-colors opacity-0 group-hover:opacity-100"
-                title="Delete Subject"
+                title="Eliminar Curso"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -278,11 +284,11 @@ function SubjectList() {
       </div>
 
       <ConfirmModal
-        isOpen={!!subjectToDelete}
-        title="Eliminar Materia"
-        message={`Estás Seguro que queres elimiar "${subjectToDelete?.name}"? Esto va a eliminar todos sus datos de asistencia. ESTA ACCIÓN NO SE PUEDE DESHACER`}
-        onConfirm={handleDeleteSubject}
-        onCancel={() => setSubjectToDelete(null)}
+        isOpen={!!divisionToDelete}
+        title="Eliminar Curso"
+        message={`¿Estás seguro que quieres eliminar "${divisionToDelete?.name}"? Esto eliminará sus alumnos, sus materias asignadas y todos los registros de asistencia. ESTA ACCIÓN NO SE PUEDE DESHACER.`}
+        onConfirm={handleDelete}
+        onCancel={() => setDivisionToDelete(null)}
       />
 
       <ConfirmModal
@@ -296,58 +302,66 @@ function SubjectList() {
   );
 }
 
-function CourseList() {
-  const { subjectId } = useParams();
+function DivisionSubjects() {
+  const { divisionId } = useParams();
+  const [division, setDivision] = useState<Division | null>(null);
   const [courses, setCourses] = useState<Course[]>([]);
-  const [newCourseName, setNewCourseName] = useState('');
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [subjectName, setSubjectName] = useState('');
   const [selectedDays, setSelectedDays] = useState<number[]>([]);
-  const [courseYear, setCourseYear] = useState<number>(new Date().getFullYear());
   const [isAdding, setIsAdding] = useState(false);
   const [courseToDelete, setCourseToDelete] = useState<Course | null>(null);
   const navigate = useNavigate();
 
-  const fetchCourses = () => {
-    fetchJson(`/api/subjects/${subjectId}/courses`)
-      .then(setCourses)
+  const fetchData = () => {
+    fetchJson(`/api/divisions/${divisionId}`)
+      .then(data => {
+        setDivision(data);
+        setCourses(data.courses);
+      })
       .catch(err => {
-        console.error('Error cargando cursos:', err);
-        alert('No se pudieron cargar los cursos. Verifique la conexión.');
+        console.error('Error cargando el curso:', err);
+        alert('No se pudo cargar el curso. Verifique la conexión.');
       });
+    fetchJson('/api/subjects').then(setSubjects).catch(() => {});
   };
 
   useEffect(() => {
-    fetchCourses();
-  }, [subjectId]);
+    fetchData();
+  }, [divisionId]);
 
-  const handleAddCourse = async (e: React.FormEvent) => {
+  const handleAssign = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCourseName.trim() || selectedDays.length === 0) {
-      alert('Please enter a course name and select at least one day.');
+    if (!subjectName.trim() || selectedDays.length === 0) {
+      alert('Ingrese una materia y seleccione al menos un día.');
       return;
     }
-    
-    await fetch(`/api/subjects/${subjectId}/courses`, {
+
+    const res = await fetch(`/api/divisions/${divisionId}/courses`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: newCourseName, schedule: selectedDays, year: courseYear })
+      body: JSON.stringify({ subjectName, schedule: selectedDays })
     });
+    if (res.status === 409) {
+      alert('Esa materia ya está asignada a este curso.');
+      return;
+    }
 
-    setNewCourseName('');
+    setSubjectName('');
     setSelectedDays([]);
-    setCourseYear(new Date().getFullYear());
     setIsAdding(false);
-    fetchCourses();
+    fetchData();
   };
 
   const toggleDay = (dayId: number) => {
-    setSelectedDays(prev => 
+    setSelectedDays(prev =>
       prev.includes(dayId) ? prev.filter(d => d !== dayId) : [...prev, dayId].sort()
     );
   };
 
   const handleDeleteCourse = async (password?: string) => {
     if (!courseToDelete) return;
-    const res = await fetch(`/api/courses/${courseToDelete.id}`, { 
+    const res = await fetch(`/api/courses/${courseToDelete.id}`, {
       method: 'DELETE',
       headers: { 'x-admin-password': password || '' }
     });
@@ -358,39 +372,43 @@ function CourseList() {
     }
 
     setCourseToDelete(null);
-    fetchCourses();
+    fetchData();
   };
 
   return (
     <div className="max-w-4xl mx-auto p-4 md:p-6">
-      <button 
+      <button
         onClick={() => navigate('/')}
         className="mb-6 flex items-center gap-2 text-slate-500 hover:text-indigo-600 transition-colors"
       >
-        <ArrowLeft className="w-4 h-4" /> Volver a Materias
+        <ArrowLeft className="w-4 h-4" /> Volver a Cursos
       </button>
-      
+
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-8">
-        <h1 className="text-3xl font-bold text-slate-800">Cursos</h1>
-        <button 
+        <h1 className="text-3xl font-bold text-slate-800">{division?.name} <span className="text-lg text-slate-400">{division?.year}</span></h1>
+        <button
           onClick={() => setIsAdding(!isAdding)}
           className="w-full sm:w-auto flex justify-center items-center gap-2 bg-indigo-50 text-indigo-600 hover:bg-indigo-100 px-4 py-2 rounded-lg font-medium transition-colors"
         >
-          <Plus className="w-4 h-4" /> añadir Curso
+          <Plus className="w-4 h-4" /> Asignar Materia
         </button>
       </div>
 
       {isAdding && (
-        <form onSubmit={handleAddCourse} className="mb-6 bg-white p-6 rounded-xl shadow-sm border border-slate-200 flex flex-col gap-4">
+        <form onSubmit={handleAssign} className="mb-6 bg-white p-6 rounded-xl shadow-sm border border-slate-200 flex flex-col gap-4">
           <input
             type="text"
-            value={newCourseName}
-            onChange={(e) => setNewCourseName(e.target.value)}
-            placeholder="Nombre del Curso (ej: Álgebra I)"
+            list="subject-options"
+            value={subjectName}
+            onChange={(e) => setSubjectName(e.target.value)}
+            placeholder="Materia (elegí una existente o escribí una nueva)"
             className="w-full border border-slate-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             autoFocus
           />
-          
+          <datalist id="subject-options">
+            {subjects.map(s => <option key={s.id} value={s.name} />)}
+          </datalist>
+
           <div>
             <label className="block text-sm font-medium text-slate-700 mb-2">Días de clase</label>
             <div className="flex flex-wrap gap-2">
@@ -411,21 +429,9 @@ function CourseList() {
             </div>
           </div>
 
-          <div>
-            <label className="block text-sm font-medium text-slate-700 mb-2">Año lectivo</label>
-            <input
-              type="number"
-              value={courseYear}
-              onChange={(e) => setCourseYear(Number(e.target.value))}
-              min={2000}
-              max={2100}
-              className="w-32 border border-slate-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-          </div>
-
           <div className="flex justify-end mt-2">
             <button type="submit" className="w-full sm:w-auto bg-indigo-600 text-white px-6 py-2 rounded-lg font-medium hover:bg-indigo-700 transition-colors">
-              Guardar Curso
+              Asignar
             </button>
           </div>
         </form>
@@ -433,12 +439,12 @@ function CourseList() {
 
       {courses.length === 0 && !isAdding && (
         <div className="text-center py-12 bg-white rounded-xl border border-slate-200 border-dashed">
-          <p className="text-slate-500 mb-4">No hay cursos para esta materia, cree uno</p>
-          <button 
+          <p className="text-slate-500 mb-4">Este curso no tiene materias, asigne una</p>
+          <button
             onClick={() => setIsAdding(true)}
             className="inline-flex items-center gap-2 bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 rounded-lg font-medium transition-colors"
           >
-            <Plus className="w-4 h-4" />Añadir Curso
+            <Plus className="w-4 h-4" />Asignar Materia
           </button>
         </div>
       )}
@@ -451,7 +457,7 @@ function CourseList() {
             className="bg-white rounded-xl p-6 shadow-sm border border-slate-200 hover:shadow-md hover:border-indigo-300 transition-all group flex items-center justify-between"
           >
             <span className="text-lg font-medium text-slate-700 group-hover:text-indigo-700">
-              {course.name}
+              {course.subject_name}
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -461,7 +467,7 @@ function CourseList() {
                   setCourseToDelete(course);
                 }}
                 className="p-2 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-colors opacity-0 group-hover:opacity-100"
-                title="Delete Course"
+                title="Quitar materia"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -473,8 +479,8 @@ function CourseList() {
 
       <ConfirmModal
         isOpen={!!courseToDelete}
-        title="Eliminar Curso"
-        message={`¿Estás seguro que quieres eliminar "${courseToDelete?.name}"? Esto eliminará permanentemente todos los estudiantes y registros de asistencia de este curso. ESTA ACCIÓN NO SE PUEDE DESHACER.`}
+        title="Quitar Materia"
+        message={`¿Estás seguro que quieres quitar "${courseToDelete?.subject_name}" de este curso? Se eliminarán todos sus registros de asistencia; los alumnos se conservan. ESTA ACCIÓN NO SE PUEDE DESHACER.`}
         onConfirm={handleDeleteCourse}
         onCancel={() => setCourseToDelete(null)}
       />
@@ -747,12 +753,12 @@ function ExcelGrid() {
       <div className="bg-white border-b border-slate-200 px-4 py-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-4">
           <button 
-            onClick={() => navigate(`/subjects/${course.subject_id}/courses`)}
+            onClick={() => navigate(`/divisions/${course.division_id}`)}
             className="p-2 hover:bg-slate-100 rounded-full text-slate-500 transition-colors"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
-          <h1 className="text-xl font-semibold text-slate-800">{course.name} - Presentismo</h1>
+          <h1 className="text-xl font-semibold text-slate-800">{course.name} – {course.subject_name} - Presentismo</h1>
         </div>
         <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full sm:w-auto">
           <input 
@@ -1006,7 +1012,7 @@ function ExcelGrid() {
       <ConfirmModal
         isOpen={!!studentToDelete}
         title="Eliminar Estudiante"
-        message={`¿Estás seguro que quieres eliminar a "${studentToDelete?.name}"? Esto lo eliminará permanentemente del curso y borrará todos sus registros de asistencia. ESTA ACCIÓN NO SE PUEDE DESHACER.`}
+        message={`¿Estás seguro que quieres eliminar a "${studentToDelete?.name}"? Esto lo eliminará permanentemente del curso (en todas sus materias). ESTA ACCIÓN NO SE PUEDE DESHACER.`}
         onConfirm={handleDeleteStudent}
         onCancel={() => setStudentToDelete(null)}
       />
@@ -1019,8 +1025,8 @@ export default function App() {
     <Router>
       <div className="min-h-screen bg-slate-50 font-sans">
         <Routes>
-          <Route path="/" element={<SubjectList />} />
-          <Route path="/subjects/:subjectId/courses" element={<CourseList />} />
+          <Route path="/" element={<DivisionList />} />
+          <Route path="/divisions/:divisionId" element={<DivisionSubjects />} />
           <Route path="/courses/:courseId" element={<ExcelGrid />} />
         </Routes>
       </div>

@@ -10,7 +10,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
 import multer from 'multer';
 import AdmZip from 'adm-zip';
-import { randomUUID } from 'crypto';
+import { runMigrations, migrateToDivisions, importLegacyCourse } from './migrations';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,93 +24,13 @@ if (!fs.existsSync(dataDir)) {
 const dbPath = path.join(dataDir, 'attendance.db');
 const db = new Database(dbPath);
 
-// Initialize database.
-// NOTE: the legacy JSON columns (students_json, attendance_json) are kept for
-// backwards compatibility and as a rollback safety net. Live data now lives in
-// the normalized `students` and `attendance` tables (see migration below).
-db.exec(`
-  CREATE TABLE IF NOT EXISTS subjects (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS courses (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    subject_id INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    schedule_json TEXT DEFAULT '[]',
-    students_json TEXT DEFAULT '[]',
-    attendance_json TEXT DEFAULT '{}',
-    FOREIGN KEY (subject_id) REFERENCES subjects(id)
-  );
-
-  CREATE TABLE IF NOT EXISTS students (
-    id TEXT PRIMARY KEY,
-    course_id INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    group_name TEXT
-  );
-
-  CREATE TABLE IF NOT EXISTS attendance (
-    course_id INTEGER NOT NULL,
-    month TEXT NOT NULL,
-    day INTEGER NOT NULL,
-    student_id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    PRIMARY KEY (course_id, month, day, student_id)
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_students_course ON students(course_id);
-  CREATE INDEX IF NOT EXISTS idx_attendance_course ON attendance(course_id);
-`);
-
-// Idempotent column adds (older DBs may predate these columns).
-for (const stmt of [
-  'ALTER TABLE courses ADD COLUMN schedule_json TEXT DEFAULT "[]"',
-  'ALTER TABLE courses ADD COLUMN year INTEGER DEFAULT 2026',
-]) {
-  try { db.exec(stmt); } catch (e) { /* column already exists */ }
-}
-
-// Correct a historical month-name typo. Because the month name is used as a
-// storage key, existing data must be re-keyed rather than just relabeled.
-const MONTH_FIXES: Record<string, string> = { 'Novembiembre': 'Noviembre' };
-
-// One-time, non-destructive migration of the legacy JSON blobs into the
-// normalized tables. Guarded by PRAGMA user_version so it runs exactly once and
-// never duplicates or corrupts data. The JSON columns are left untouched.
-const schemaVersion = db.pragma('user_version', { simple: true }) as number;
-if (schemaVersion < 1) {
-  const migrate = db.transaction(() => {
-    const legacyCourses = db.prepare('SELECT id, students_json, attendance_json FROM courses').all() as any[];
-    const insStudent = db.prepare('INSERT OR IGNORE INTO students (id, course_id, name, group_name) VALUES (?, ?, ?, ?)');
-    const insAtt = db.prepare('INSERT OR IGNORE INTO attendance (course_id, month, day, student_id, status) VALUES (?, ?, ?, ?, ?)');
-
-    for (const c of legacyCourses) {
-      const students = JSON.parse(c.students_json || '[]');
-      for (const s of students) {
-        const id = s.id != null ? String(s.id) : randomUUID();
-        insStudent.run(id, c.id, s.name ?? '', s.group ?? null);
-      }
-      const attendance = JSON.parse(c.attendance_json || '{}');
-      for (const rawMonth in attendance) {
-        const month = MONTH_FIXES[rawMonth] || rawMonth;
-        for (const day in attendance[rawMonth]) {
-          for (const studentId in attendance[rawMonth][day]) {
-            const status = attendance[rawMonth][day][studentId];
-            if (status) insAtt.run(c.id, month, Number(day), String(studentId), status);
-          }
-        }
-      }
-    }
-    db.pragma('user_version = 1');
-  });
-  migrate();
-}
+// Schema creation + automatic, backed-up migration (see migrations.ts).
+runMigrations(db, dataDir);
 
 // --- Helpers that read the normalized tables back into the API's shape ---
 function getCourseStudents(courseId: number | string) {
-  const rows = db.prepare('SELECT id, name, group_name FROM students WHERE course_id = ?').all(courseId) as any[];
+  // Students belong to the division (general course) and are shared by all its subjects.
+  const rows = db.prepare('SELECT id, name, group_name FROM students WHERE division_id = (SELECT division_id FROM courses WHERE id = ?)').all(courseId) as any[];
   return rows.map(r => ({ id: r.id, name: r.name, group: r.group_name || undefined }));
 }
 
@@ -193,41 +113,61 @@ async function startServer() {
     res.json(subjects);
   });
 
-  app.post('/api/subjects', (req, res) => {
-    const { name } = req.body;
-    const result = db.prepare('INSERT INTO subjects (name) VALUES (?)').run(name);
-    res.json({ id: result.lastInsertRowid, name });
+  app.get('/api/divisions', (req, res) => {
+    res.json(db.prepare('SELECT id, name, year FROM divisions ORDER BY year DESC, name').all());
   });
 
-  app.delete('/api/subjects/:id', verifyAdmin, (req, res) => {
-    const subjectId = req.params.id;
+  app.post('/api/divisions', (req, res) => {
+    const name = String(req.body.name ?? '').trim();
+    if (!name) return res.status(400).json({ error: 'Name required' });
+    const year = Number(req.body.year) || 2026;
+    const result = db.prepare('INSERT INTO divisions (name, year) VALUES (?, ?)').run(name, year);
+    res.json({ id: result.lastInsertRowid, name, year });
+  });
+
+  app.get('/api/divisions/:id', (req, res) => {
+    const division = db.prepare('SELECT id, name, year FROM divisions WHERE id = ?').get(req.params.id) as any;
+    if (!division) return res.status(404).json({ error: 'Division not found' });
+    const courses = db.prepare(`SELECT c.id, c.subject_id, s.name AS subject_name FROM courses c
+      JOIN subjects s ON s.id = c.subject_id WHERE c.division_id = ? ORDER BY s.name`).all(division.id);
+    res.json({ ...division, courses });
+  });
+
+  app.delete('/api/divisions/:id', verifyAdmin, (req, res) => {
+    const id = req.params.id;
     db.transaction(() => {
-      const courseIds = (db.prepare('SELECT id FROM courses WHERE subject_id = ?').all(subjectId) as any[]).map(c => c.id);
-      const delStudents = db.prepare('DELETE FROM students WHERE course_id = ?');
+      const courseIds = (db.prepare('SELECT id FROM courses WHERE division_id = ?').all(id) as any[]).map(c => c.id);
       const delAtt = db.prepare('DELETE FROM attendance WHERE course_id = ?');
-      for (const cid of courseIds) { delStudents.run(cid); delAtt.run(cid); }
-      db.prepare('DELETE FROM courses WHERE subject_id = ?').run(subjectId);
-      db.prepare('DELETE FROM subjects WHERE id = ?').run(subjectId);
+      for (const cid of courseIds) delAtt.run(cid);
+      db.prepare('DELETE FROM students WHERE division_id = ?').run(id);
+      db.prepare('DELETE FROM courses WHERE division_id = ?').run(id);
+      db.prepare('DELETE FROM divisions WHERE id = ?').run(id);
     })();
     res.json({ success: true });
   });
 
-  app.get('/api/subjects/:id/courses', (req, res) => {
-    const courses = db.prepare('SELECT id, name FROM courses WHERE subject_id = ?').all(req.params.id);
-    res.json(courses);
+  // Assign a subject (found by name, or created) to a division.
+  app.post('/api/divisions/:id/courses', (req, res) => {
+    const division = db.prepare('SELECT id, name, year FROM divisions WHERE id = ?').get(req.params.id) as any;
+    if (!division) return res.status(404).json({ error: 'Division not found' });
+    const subjectName = String(req.body.subjectName ?? '').trim();
+    if (!subjectName) return res.status(400).json({ error: 'Subject name required' });
+
+    const result = db.transaction(() => {
+      let subject = db.prepare('SELECT id FROM subjects WHERE lower(name) = lower(?)').get(subjectName) as any;
+      if (!subject) subject = { id: db.prepare('INSERT INTO subjects (name) VALUES (?)').run(subjectName).lastInsertRowid };
+      if (db.prepare('SELECT 1 FROM courses WHERE division_id = ? AND subject_id = ?').get(division.id, subject.id)) return null;
+      return db.prepare('INSERT INTO courses (subject_id, name, schedule_json, students_json, attendance_json, year, division_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(subject.id, division.name, JSON.stringify(req.body.schedule || []), '[]', '{}', division.year, division.id);
+    })();
+    if (!result) return res.status(409).json({ error: 'Subject already assigned to this course' });
+    res.json({ id: result.lastInsertRowid });
   });
 
-  app.post('/api/subjects/:id/courses', (req, res) => {
-    const { name, schedule, year } = req.body;
-    const courseYear = Number(year) || 2026;
-    const result = db.prepare('INSERT INTO courses (subject_id, name, schedule_json, students_json, attendance_json, year) VALUES (?, ?, ?, ?, ?, ?)').run(req.params.id, name, JSON.stringify(schedule || []), '[]', '{}', courseYear);
-    res.json({ id: result.lastInsertRowid, subject_id: req.params.id, name, schedule, year: courseYear });
-  });
-
+  // Removes only this subject's assignment and its attendance; the division's students stay.
   app.delete('/api/courses/:id', verifyAdmin, (req, res) => {
     const courseId = req.params.id;
     db.transaction(() => {
-      db.prepare('DELETE FROM students WHERE course_id = ?').run(courseId);
       db.prepare('DELETE FROM attendance WHERE course_id = ?').run(courseId);
       db.prepare('DELETE FROM courses WHERE id = ?').run(courseId);
     })();
@@ -235,7 +175,7 @@ async function startServer() {
   });
 
   app.get('/api/courses/:id', (req, res) => {
-    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as any;
+    const course = db.prepare('SELECT c.*, s.name AS subject_name FROM courses c JOIN subjects s ON s.id = c.subject_id WHERE c.id = ?').get(req.params.id) as any;
     if (course) {
       res.json({
         ...course,
@@ -290,7 +230,7 @@ async function startServer() {
   app.post('/api/courses/:id/students', (req, res, next) => {
     // Only verify admin if students are being removed
     const { students } = req.body;
-    const row = db.prepare('SELECT COUNT(*) AS c FROM students WHERE course_id = ?').get(req.params.id) as any;
+    const row = db.prepare('SELECT COUNT(*) AS c FROM students WHERE division_id = (SELECT division_id FROM courses WHERE id = ?)').get(req.params.id) as any;
     if (row && students.length < row.c) {
       return verifyAdmin(req, res, next);
     }
@@ -301,17 +241,20 @@ async function startServer() {
     // Sync the students table to the provided list: delete removed ones, upsert
     // the rest. Attendance rows are left untouched (orphans are ignored by the
     // UI, matching the previous JSON behaviour).
+    const course = db.prepare('SELECT division_id FROM courses WHERE id = ?').get(courseId) as any;
+    if (!course) return res.status(404).json({ error: 'Course not found' });
+    const divisionId = course.division_id;
     db.transaction(() => {
       const incomingIds = new Set(students.map((s: any) => String(s.id)));
-      const existing = db.prepare('SELECT id FROM students WHERE course_id = ?').all(courseId) as any[];
-      const del = db.prepare('DELETE FROM students WHERE course_id = ? AND id = ?');
+      const existing = db.prepare('SELECT id FROM students WHERE division_id = ?').all(divisionId) as any[];
+      const del = db.prepare('DELETE FROM students WHERE id = ?');
       for (const e of existing) {
-        if (!incomingIds.has(String(e.id))) del.run(courseId, e.id);
+        if (!incomingIds.has(String(e.id))) del.run(e.id);
       }
-      const up = db.prepare(`INSERT INTO students (id, course_id, name, group_name) VALUES (?, ?, ?, ?)
-                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, group_name = excluded.group_name, course_id = excluded.course_id`);
+      const up = db.prepare(`INSERT INTO students (id, course_id, division_id, name, group_name) VALUES (?, ?, ?, ?, ?)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, group_name = excluded.group_name`);
       for (const s of students) {
-        up.run(String(s.id), courseId, s.name ?? '', s.group ?? null);
+        up.run(String(s.id), courseId, divisionId, s.name ?? '', s.group ?? null);
       }
     })();
     res.json({ success: true });
@@ -319,20 +262,33 @@ async function startServer() {
 
   app.get('/api/backup', (req, res) => {
     const subjects = db.prepare('SELECT * FROM subjects').all();
+    const divisions = db.prepare('SELECT * FROM divisions').all() as any[];
     const rawCourses = db.prepare('SELECT * FROM courses').all() as any[];
+    const students = db.prepare('SELECT id, course_id, division_id, name, group_name FROM students').all();
+    const attendance = db.prepare('SELECT course_id, month, day, student_id, status FROM attendance').all();
 
-    // Rebuild the JSON columns from the normalized tables so the backup always
-    // reflects current data. Shape is kept identical to the legacy format, so
-    // both old and new backups restore through the same code path.
-    const courses = rawCourses.map((c: any) => ({
-      id: c.id,
-      subject_id: c.subject_id,
-      name: c.name,
-      schedule_json: c.schedule_json || '[]',
-      year: c.year ?? 2026,
-      students_json: JSON.stringify(getCourseStudents(c.id)),
-      attendance_json: JSON.stringify(getCourseAttendance(c.id)),
-    }));
+    // `courses` keeps the legacy per-course shape (students_json/attendance_json) so the
+    // previous program version can restore this file. Shared students are duplicated per
+    // course with ids suffixed "@<courseId>", because the old schema needs unique ids.
+    // Newer versions restore from the normalized `divisions/students/attendance` instead.
+    const courses = rawCourses.map((c: any) => {
+      const sfx = (id: string) => `${id}@${c.id}`;
+      const att = getCourseAttendance(c.id);
+      const legacyAtt: Record<string, Record<string, Record<string, string>>> = {};
+      for (const m in att) for (const d in att[m]) for (const sid in att[m][d]) {
+        ((legacyAtt[m] ??= {})[d] ??= {})[sfx(sid)] = att[m][d][sid];
+      }
+      return {
+        id: c.id,
+        subject_id: c.subject_id,
+        division_id: c.division_id,
+        name: c.name,
+        schedule_json: c.schedule_json || '[]',
+        year: c.year ?? 2026,
+        students_json: JSON.stringify(getCourseStudents(c.id).map(s => ({ ...s, id: sfx(s.id) }))),
+        attendance_json: JSON.stringify(legacyAtt),
+      };
+    });
 
     const archive = archiver('zip', {
       zlib: { level: 9 }
@@ -341,40 +297,39 @@ async function startServer() {
     res.attachment('attendance_backup.zip');
     archive.pipe(res);
 
-    archive.append(JSON.stringify({ subjects, courses }, null, 2), { name: 'backup_data.json' });
+    archive.append(JSON.stringify({ version: 2, subjects, divisions, courses, students, attendance }, null, 2), { name: 'backup_data.json' });
 
-    for (const subject of subjects as any[]) {
-      const subjectCourses = courses.filter((c: any) => c.subject_id === subject.id);
-      for (const course of subjectCourses as any[]) {
-        const students = JSON.parse(course.students_json || '[]');
-        const attendance = JSON.parse(course.attendance_json || '{}');
+    for (const course of rawCourses) {
+      const subject = (subjects as any[]).find(s => s.id === course.subject_id);
+      if (!subject) continue;
+      const studentList = getCourseStudents(course.id);
+      const attendanceData = getCourseAttendance(course.id);
 
-        const wb = xlsx.utils.book_new();
+      const wb = xlsx.utils.book_new();
 
-        const wsData = [['ID', 'Name', 'Group']];
-        students.forEach((s: any) => {
-          wsData.push([s.id, s.name, s.group || '']);
-        });
-        const ws = xlsx.utils.aoa_to_sheet(wsData);
-        xlsx.utils.book_append_sheet(wb, ws, 'Students');
+      const wsData = [['ID', 'Name', 'Group']];
+      studentList.forEach((s: any) => {
+        wsData.push([s.id, s.name, s.group || '']);
+      });
+      const ws = xlsx.utils.aoa_to_sheet(wsData);
+      xlsx.utils.book_append_sheet(wb, ws, 'Students');
 
-        const studentNames = new Map<string, string>(
-          students.map((s: any) => [String(s.id), s.name])
-        );
-        const attData = [['Month', 'Day', 'Student ID', 'Student Name', 'Status']];
-        for (const month in attendance) {
-          for (const day in attendance[month]) {
-            for (const studentId in attendance[month][day]) {
-              attData.push([month, day, studentId, studentNames.get(studentId) || '', attendance[month][day][studentId]]);
-            }
+      const studentNames = new Map<string, string>(
+        studentList.map((s: any) => [String(s.id), s.name])
+      );
+      const attData = [['Month', 'Day', 'Student ID', 'Student Name', 'Status']];
+      for (const month in attendanceData) {
+        for (const day in attendanceData[month]) {
+          for (const studentId in attendanceData[month][day]) {
+            attData.push([month, day, studentId, studentNames.get(studentId) || '', attendanceData[month][day][studentId]]);
           }
         }
-        const wsAtt = xlsx.utils.aoa_to_sheet(attData);
-        xlsx.utils.book_append_sheet(wb, wsAtt, 'Attendance');
-
-        const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
-        archive.append(buffer, { name: `${subject.name}/${course.name}.xlsx` });
       }
+      const wsAtt = xlsx.utils.aoa_to_sheet(attData);
+      xlsx.utils.book_append_sheet(wb, wsAtt, 'Attendance');
+
+      const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+      archive.append(buffer, { name: `${course.name}/${subject.name}.xlsx` });
     }
 
     archive.finalize();
@@ -401,50 +356,39 @@ async function startServer() {
       }
 
       if (backupDataJson) {
-        const { subjects, courses } = JSON.parse(backupDataJson);
-        
+        const backup = JSON.parse(backupDataJson);
+        const { subjects, courses } = backup;
+
         db.transaction(() => {
           db.prepare('DELETE FROM attendance').run();
           db.prepare('DELETE FROM students').run();
           db.prepare('DELETE FROM courses').run();
+          db.prepare('DELETE FROM divisions').run();
           db.prepare('DELETE FROM subjects').run();
 
-          if (subjects && subjects.length > 0) {
-            const insertSubject = db.prepare('INSERT INTO subjects (id, name) VALUES (?, ?)');
-            for (const sub of subjects) {
-              insertSubject.run(sub.id, sub.name);
-            }
-          }
+          const insertSubject = db.prepare('INSERT INTO subjects (id, name) VALUES (?, ?)');
+          for (const sub of subjects ?? []) insertSubject.run(sub.id, sub.name);
 
-          if (courses && courses.length > 0) {
-            // Keep the legacy JSON columns for compatibility AND populate the
-            // normalized tables. Works for both old backups (that already carry
-            // students_json/attendance_json) and new ones (same shape).
+          if (backup.version >= 2) {
+            // Current format: restore the normalized tables as they are.
+            const insDiv = db.prepare('INSERT INTO divisions (id, name, year) VALUES (?, ?, ?)');
+            for (const d of backup.divisions ?? []) insDiv.run(d.id, d.name, d.year ?? 2026);
+            const insCourse = db.prepare('INSERT INTO courses (id, subject_id, name, schedule_json, year, division_id) VALUES (?, ?, ?, ?, ?, ?)');
+            for (const c of courses ?? []) insCourse.run(c.id, c.subject_id, c.name, c.schedule_json ?? '[]', c.year ?? 2026, c.division_id);
+            const insStudent = db.prepare('INSERT INTO students (id, course_id, division_id, name, group_name) VALUES (?, ?, ?, ?, ?)');
+            for (const s of backup.students ?? []) insStudent.run(s.id, s.course_id, s.division_id, s.name, s.group_name ?? null);
+            const insAtt = db.prepare('INSERT INTO attendance (course_id, month, day, student_id, status) VALUES (?, ?, ?, ?, ?)');
+            for (const a of backup.attendance ?? []) insAtt.run(a.course_id, a.month, a.day, a.student_id, a.status);
+          } else {
+            // Legacy (pre-division) backup: import per-course JSON, then group into divisions.
             const insertCourse = db.prepare('INSERT INTO courses (id, subject_id, name, schedule_json, students_json, attendance_json, year) VALUES (?, ?, ?, ?, ?, ?, ?)');
-            const insStudent = db.prepare('INSERT OR IGNORE INTO students (id, course_id, name, group_name) VALUES (?, ?, ?, ?)');
-            const insAtt = db.prepare('INSERT OR IGNORE INTO attendance (course_id, month, day, student_id, status) VALUES (?, ?, ?, ?, ?)');
-
-            for (const c of courses) {
+            for (const c of courses ?? []) {
               const studentsJson = c.students_json ?? '[]';
               const attendanceJson = c.attendance_json ?? '{}';
               insertCourse.run(c.id, c.subject_id, c.name, c.schedule_json ?? '[]', studentsJson, attendanceJson, c.year ?? 2026);
-
-              const students = JSON.parse(studentsJson || '[]');
-              for (const s of students) {
-                const id = s.id != null ? String(s.id) : randomUUID();
-                insStudent.run(id, c.id, s.name ?? '', s.group ?? null);
-              }
-              const attendance = JSON.parse(attendanceJson || '{}');
-              for (const rawMonth in attendance) {
-                const month = MONTH_FIXES[rawMonth] || rawMonth;
-                for (const day in attendance[rawMonth]) {
-                  for (const studentId in attendance[rawMonth][day]) {
-                    const status = attendance[rawMonth][day][studentId];
-                    if (status) insAtt.run(c.id, month, Number(day), String(studentId), status);
-                  }
-                }
-              }
+              importLegacyCourse(db, c.id, studentsJson, attendanceJson);
             }
+            migrateToDivisions(db);
           }
         })();
 
